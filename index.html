@@ -1,0 +1,1012 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { 
+  Save, FolderOpen, Undo, Redo, 
+  SplitSquareHorizontal, SplitSquareVertical, 
+  MessageCirclePlus, Trash2, GripHorizontal,
+  PenTool, MousePointer2, Plus, X, Move, Scaling, File, StickyNote
+} from 'lucide-react';
+
+// 유니크 ID 생성기
+const generateId = () => Math.random().toString(36).substr(2, 9);
+
+// 용지 규격 비율 정의 (안전선 비율 포함)
+const PAPER_CONFIG = {
+  'A5': { 
+    name: 'A5 (148x210)', 
+    w: 740, 
+    h: 1050, 
+    safeW: 84.45, 
+    safeH: 85.71,
+    getSafeRect: () => ({
+      x: (100 - 84.45) / 2, // 7.775%
+      y: (100 - 85.71) / 2, // 7.145%
+      w: 84.45,
+      h: 85.71
+    })
+  },
+  'B6': { 
+    name: 'B6 (128x182)', 
+    w: 640, 
+    h: 910, 
+    safeW: 82.03, 
+    safeH: 82.41,
+    getSafeRect: () => ({
+      x: (100 - 82.03) / 2, // 8.985%
+      y: (100 - 82.41) / 2, // 8.795%
+      w: 82.03,
+      h: 82.41
+    })
+  }
+};
+
+// 페이지당 기본 데이터 구조 생성기 (기본 생성 컷은 안전 가이드라인선 크기에 맞춤)
+const createDefaultPageData = (paperSize = 'A5') => {
+  const safeRect = PAPER_CONFIG[paperSize].getSafeRect();
+  return {
+    panels: [{ 
+      id: generateId(), 
+      x: safeRect.x, 
+      y: safeRect.y, 
+      w: safeRect.w, 
+      h: safeRect.h 
+    }],
+    bubbles: [], // 자유롭게 배치 가능한 독자적 말풍선 레이어
+    drawings: [] // 펜 드로잉 메모 벡터 경로 저장소
+  };
+};
+
+export default function App() {
+  const [paperSize, setPaperSize] = useState('A5');
+  const currentDims = PAPER_CONFIG[paperSize];
+  
+  const canvasRef = useRef(null);
+  const [isDrawingMode, setIsDrawingMode] = useState(false);
+
+  // 🔹 콘티 프로젝트 제목 상태 관리
+  const [projectTitle, setProjectTitle] = useState('무제 콘티');
+
+  // 🔹 모바일 및 클릭 조작성 향상을 위한 현재 선택된 컷 ID 상태
+  const [selectedPanelId, setSelectedPanelId] = useState(null);
+
+  // 1. 페이지 레이아웃 메타 데이터 (Undo/Redo 추적 대상에서 명시적으로 제외)
+  const initialPageId = generateId();
+  const [pagesInfo, setPagesInfo] = useState([{ id: initialPageId, memo: '' }]);
+  const [currentPageId, setCurrentPageId] = useState(initialPageId);
+
+  // 2. 각 페이지별 독립적인 로컬 히스토리 데이터 (완벽한 작업 분리)
+  const [pageHistories, setPageHistories] = useState({
+    [initialPageId]: { past: [], present: createDefaultPageData('A5'), future: [] }
+  });
+
+  // 현재 페이지의 상태 및 안전한 데이터 접근 참조
+  const currentHistory = pageHistories[currentPageId] || { past: [], present: createDefaultPageData(paperSize), future: [] };
+  const currentPageData = currentHistory.present;
+  const currentPageInfo = pagesInfo.find(p => p.id === currentPageId) || pagesInfo[0];
+  const pageIndex = pagesInfo.findIndex(p => p.id === currentPageId);
+
+  // 용지 규격 변경 시, 히스토리 전체의 빈 용지를 선택된 규격 안전선 사이즈에 맞춤 조정 대응
+  useEffect(() => {
+    setPageHistories(prev => {
+      const updated = { ...prev };
+      Object.keys(updated).forEach(id => {
+        const hist = updated[id];
+        if (hist.present.panels.length === 1 && hist.past.length === 0) {
+          const safeRect = PAPER_CONFIG[paperSize].getSafeRect();
+          hist.present = {
+            ...hist.present,
+            panels: [{
+              ...hist.present.panels[0],
+              x: safeRect.x,
+              y: safeRect.y,
+              w: safeRect.w,
+              h: safeRect.h
+            }]
+          };
+        }
+      });
+      return updated;
+    });
+  }, [paperSize]);
+
+  // 히스토리에 기록을 정밀하게 남기는 데이터 업데이트 로직 (Undo/Redo 대상)
+  const updateData = (updater) => {
+    setPageHistories(prev => {
+      const hist = prev[currentPageId] || { past: [], present: createDefaultPageData(paperSize), future: [] };
+      const nextPresent = typeof updater === 'function' ? updater(hist.present) : updater;
+      return {
+        ...prev,
+        [currentPageId]: {
+          past: [...hist.past, hist.present],
+          present: nextPresent,
+          future: []
+        }
+      };
+    });
+  };
+
+  // 마우스 이동 등 실시간 드래깅 시 히스토리 중복 적체 방지를 위해 조용히 present만 업데이트
+  const updateDataWithoutHistory = (updater) => {
+    setPageHistories(prev => {
+      const hist = prev[currentPageId] || { past: [], present: createDefaultPageData(paperSize), future: [] };
+      const nextPresent = typeof updater === 'function' ? updater(hist.present) : updater;
+      return { ...prev, [currentPageId]: { ...hist, present: nextPresent } };
+    });
+  };
+
+  const undo = () => {
+    setPageHistories(prev => {
+      const hist = prev[currentPageId];
+      if (!hist || hist.past.length === 0) return prev;
+      const previous = hist.past[hist.past.length - 1];
+      const newPast = hist.past.slice(0, hist.past.length - 1);
+      return {
+        ...prev,
+        [currentPageId]: { past: newPast, present: previous, future: [hist.present, ...hist.future] }
+      };
+    });
+  };
+
+  const redo = () => {
+    setPageHistories(prev => {
+      const hist = prev[currentPageId];
+      if (!hist || hist.future.length === 0) return prev;
+      const next = hist.future[0];
+      const newFuture = hist.future.slice(1);
+      return {
+        ...prev,
+        [currentPageId]: { past: [...hist.past, hist.present], present: next, future: newFuture }
+      };
+    });
+  };
+
+  const saveJSON = () => {
+    const exportData = {
+      projectTitle,
+      paperSize,
+      pagesInfo,
+      data: Object.fromEntries(Object.entries(pageHistories).map(([id, hist]) => [id, hist.present]))
+    };
+    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(exportData));
+    const a = document.createElement('a');
+    a.href = dataStr;
+    const sanitizedTitle = projectTitle.replace(/[/\\?%*:|"<>\s]/g, '_') || 'storyboard';
+    a.download = `${sanitizedTitle}.json`;
+    a.click();
+  };
+
+  const loadJSON = (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const loaded = JSON.parse(e.target.result);
+        if (loaded.pagesInfo && loaded.data) {
+          setProjectTitle(loaded.projectTitle || '불러온 콘티');
+          setPaperSize(loaded.paperSize || 'A5');
+          setPagesInfo(loaded.pagesInfo);
+          const restoredHistories = {};
+          loaded.pagesInfo.forEach(p => {
+            restoredHistories[p.id] = { past: [], present: loaded.data[p.id], future: [] };
+          });
+          setPageHistories(restoredHistories);
+          setCurrentPageId(loaded.pagesInfo[0].id);
+        }
+      } catch (err) { alert("잘못된 파일 형식입니다."); }
+    };
+    reader.readAsText(file);
+    event.target.value = '';
+  };
+
+  // 페이지 제어 로직
+  const addPage = () => {
+    const newId = generateId();
+    setPagesInfo(prev => [...prev, { id: newId, memo: '' }]);
+    setPageHistories(prev => ({
+      ...prev, [newId]: { past: [], present: createDefaultPageData(paperSize), future: [] }
+    }));
+    setCurrentPageId(newId);
+  };
+
+  const deletePage = (id) => {
+    if (pagesInfo.length === 1) return alert("최소 1장의 페이지가 필요합니다.");
+    setPagesInfo(prev => prev.filter(p => p.id !== id));
+    if (currentPageId === id) {
+      const remaining = pagesInfo.filter(p => p.id !== id);
+      setCurrentPageId(remaining[0].id);
+    }
+  };
+
+  const updateMemo = (text) => {
+    setPagesInfo(prev => prev.map(p => p.id === currentPageId ? { ...p, memo: text } : p));
+  };
+
+  // 컷(패널) 생성 및 관리
+  const addPanel = () => {
+    const safeRect = currentDims.getSafeRect();
+    updateData(draft => ({
+      ...draft, panels: [...draft.panels, { id: generateId(), x: safeRect.x + 10, y: safeRect.y + 10, w: 40, h: 40 }]
+    }));
+  };
+
+  // 컷 분할 및 정밀 영역 설정 로직
+  const splitPanel = (panel, direction) => {
+    updateData(draft => {
+      const others = draft.panels.filter(p => p.id !== panel.id);
+      const GAP = 2; // 분할 후 확보되는 가시적인 여백 간격 (%)
+
+      let p1 = { ...panel };
+      let p2 = { id: generateId() };
+
+      if (direction === 'row') {
+        const newH = (panel.h - GAP) / 2;
+        p1.h = newH;
+        p2.x = panel.x; 
+        p2.y = panel.y + newH + GAP;
+        p2.w = panel.w; 
+        p2.h = newH;
+      } else {
+        const newW = (panel.w - GAP) / 2;
+        p1.w = newW;
+        p2.x = panel.x + newW + GAP; 
+        p2.y = panel.y;
+        p2.w = newW; 
+        p2.h = panel.h;
+      }
+      return { ...draft, panels: [...others, p1, p2] };
+    });
+  };
+
+  const updatePanel = (id, newProps) => {
+    updateData(draft => ({
+      ...draft, panels: draft.panels.map(p => p.id === id ? { ...p, ...newProps } : p)
+    }));
+  };
+  
+  const deletePanel = (id) => updateData(draft => ({ ...draft, panels: draft.panels.filter(p => p.id !== id) }));
+  
+  const bringPanelToFront = (id) => {
+    setSelectedPanelId(id); // 선택 상태 동기화
+    updateDataWithoutHistory(draft => {
+      const target = draft.panels.find(p => p.id === id);
+      if (!target) return draft;
+      return {
+        ...draft,
+        panels: [...draft.panels.filter(p => p.id !== id), target]
+      };
+    });
+  };
+
+  // 인접 컷을 실시간으로 감지하는 알고리즘 (상, 하, 좌, 우 4개 테두리 정밀 매칭)
+  const findNeighbors = (panels, activePanel) => {
+    const rightNeighbors = [];
+    const leftNeighbors = [];
+    const bottomNeighbors = [];
+    const topNeighbors = [];
+    
+    panels.forEach(p => {
+      if (p.id === activePanel.id) return;
+      
+      const verticalOverlap = Math.max(p.y, activePanel.y) < Math.min(p.y + p.h, activePanel.y + activePanel.h);
+      const horizontalOverlap = Math.max(p.x, activePanel.x) < Math.min(p.x + p.w, activePanel.x + activePanel.w);
+
+      // 우측 인접 컷 체크
+      const rightGap = p.x - (activePanel.x + activePanel.w);
+      if (Math.abs(rightGap) < 3.0 && verticalOverlap) {
+        rightNeighbors.push({ id: p.id, startX: p.x, startW: p.w });
+      }
+
+      // 좌측 인접 컷 체크
+      const leftGap = activePanel.x - (p.x + p.w);
+      if (Math.abs(leftGap) < 3.0 && verticalOverlap) {
+        leftNeighbors.push({ id: p.id, startX: p.x, startW: p.w });
+      }
+      
+      // 하단 인접 컷 체크
+      const bottomGap = p.y - (activePanel.y + activePanel.h);
+      if (Math.abs(bottomGap) < 3.0 && horizontalOverlap) {
+        bottomNeighbors.push({ id: p.id, startY: p.y, startH: p.h });
+      }
+
+      // 상단 인접 컷 체크
+      const topGap = activePanel.y - (p.y + p.h);
+      if (Math.abs(topGap) < 3.0 && horizontalOverlap) {
+        topNeighbors.push({ id: p.id, startY: p.y, startH: p.h });
+      }
+    });
+    
+    return { rightNeighbors, leftNeighbors, bottomNeighbors, topNeighbors };
+  };
+
+  // 말풍선 추가 (자유 배치 또는 컷 내부 지정 배치 둘 다 호환)
+  const addBubble = (posX = 50, posY = 50) => {
+    updateData(draft => ({
+      ...draft, bubbles: [...draft.bubbles, { id: generateId(), text: '', x: posX, y: posY, w: 20, h: 10 }]
+    }));
+  };
+
+  // 특정 패널의 중심 좌표에 말풍선을 조준하여 투척하는 도우미 함수
+  const addBubbleToPanel = (panel) => {
+    const centerX = panel.x + (panel.w / 2);
+    const centerY = panel.y + (panel.h / 2);
+    addBubble(centerX, centerY);
+  };
+
+  const updateBubble = (id, newProps) => {
+    updateData(draft => ({
+      ...draft, bubbles: draft.bubbles.map(b => b.id === id ? { ...b, ...newProps } : b)
+    }));
+  };
+
+  const deleteBubble = (id) => updateData(draft => ({ ...draft, bubbles: draft.bubbles.filter(b => b.id !== id) }));
+
+  const bringBubbleToFront = (id) => {
+    updateDataWithoutHistory(draft => {
+      const target = draft.bubbles.find(b => b.id === id);
+      if (!target) return draft;
+      return {
+        ...draft,
+        bubbles: [...draft.bubbles.filter(b => b.id !== id), target]
+      };
+    });
+  };
+
+  const saveDrawing = (pathData) => {
+    updateData(draft => ({ ...draft, drawings: [...draft.drawings, pathData] }));
+  };
+
+  // 1. 드래그 & 리사이즈 기능 및 마우스 오버 툴바를 내장한 컷 컴포넌트
+  const DraggablePanel = ({ panel }) => {
+    const [local, setLocal] = useState({ x: panel.x, y: panel.y, w: panel.w, h: panel.h });
+    const isSelected = selectedPanelId === panel.id;
+
+    // 글로벌 원본 좌표 속성이 바뀌면 로컬 동기화 (Undo 대응)
+    useEffect(() => {
+      setLocal({ x: panel.x, y: panel.y, w: panel.w, h: panel.h });
+    }, [panel.x, panel.y, panel.w, panel.h]);
+
+    const handleDragStart = (e, type) => {
+      if (isDrawingMode) return;
+      e.preventDefault();
+      e.stopPropagation();
+      bringPanelToFront(panel.id);
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startLocal = { ...local };
+      const rect = canvasRef.current.getBoundingClientRect();
+      
+      // 드래그 시작 전, 인접해 있는 다른 컷들을 탐색 및 정보 기록 (상, 하, 좌, 우 모두 수집)
+      const { rightNeighbors, leftNeighbors, bottomNeighbors, topNeighbors } = findNeighbors(currentPageData.panels, panel);
+
+      const onPointerMove = (moveEvt) => {
+        const dx = ((moveEvt.clientX - startX) / rect.width) * 100;
+        const dy = ((moveEvt.clientY - startY) / rect.height) * 100;
+
+        if (type === 'move') {
+          const nextX = Math.max(0, Math.min(100 - startLocal.w, startLocal.x + dx));
+          const nextY = Math.max(0, Math.min(100 - startLocal.h, startLocal.y + dy));
+          setLocal(prev => ({ ...prev, x: nextX, y: nextY }));
+        } else if (type === 'resize-right') {
+          const nextW = Math.max(5, Math.min(100 - startLocal.x, startLocal.w + dx));
+          const actualDx = nextW - startLocal.w;
+          setLocal(prev => ({ ...prev, w: nextW }));
+
+          rightNeighbors.forEach(rn => {
+            const el = document.getElementById(`panel-box-${rn.id}`);
+            if (el) {
+              const nextX = Math.max(0, rn.startX + actualDx);
+              const nextW = Math.max(5, rn.startW - actualDx);
+              el.style.left = `${nextX}%`;
+              el.style.width = `${nextW}%`;
+            }
+          });
+        } else if (type === 'resize-left') {
+          const nextX = Math.max(0, Math.min(startLocal.x + startLocal.w - 5, startLocal.x + dx));
+          const actualDx = nextX - startLocal.x;
+          const nextW = startLocal.w - actualDx;
+          setLocal(prev => ({ ...prev, x: nextX, w: nextW }));
+
+          leftNeighbors.forEach(ln => {
+            const el = document.getElementById(`panel-box-${ln.id}`);
+            if (el) {
+              const nextW = Math.max(5, ln.startW + actualDx);
+              el.style.width = `${nextW}%`;
+            }
+          });
+        } else if (type === 'resize-bottom') {
+          const nextH = Math.max(5, Math.min(100 - startLocal.y, startLocal.h + dy));
+          const actualDy = nextH - startLocal.h;
+          setLocal(prev => ({ ...prev, h: nextH }));
+
+          bottomNeighbors.forEach(bn => {
+            const el = document.getElementById(`panel-box-${bn.id}`);
+            if (el) {
+              const nextY = Math.max(0, bn.startY + actualDy);
+              const nextH = Math.max(5, bn.startH - actualDy);
+              el.style.top = `${nextY}%`;
+              el.style.height = `${nextH}%`;
+            }
+          });
+        } else if (type === 'resize-top') {
+          const nextY = Math.max(0, Math.min(startLocal.y + startLocal.h - 5, startLocal.y + dy));
+          const actualDy = nextY - startLocal.y;
+          const nextH = startLocal.h - actualDy;
+          setLocal(prev => ({ ...prev, y: nextY, h: nextH }));
+
+          topNeighbors.forEach(tn => {
+            const el = document.getElementById(`panel-box-${tn.id}`);
+            if (el) {
+              const nextH = Math.max(5, tn.startH + actualDy);
+              el.style.height = `${nextH}%`;
+            }
+          });
+        } else if (type === 'resize-corner') {
+          const nextW = Math.max(5, Math.min(100 - startLocal.x, startLocal.w + dx));
+          const nextH = Math.max(5, Math.min(100 - startLocal.y, startLocal.h + dy));
+          const actualDx = nextW - startLocal.w;
+          const actualDy = nextH - startLocal.h;
+          setLocal({ ...startLocal, w: nextW, h: nextH });
+
+          rightNeighbors.forEach(rn => {
+            const el = document.getElementById(`panel-box-${rn.id}`);
+            if (el) {
+              el.style.left = `${Math.max(0, rn.startX + actualDx)}%`;
+              el.style.width = `${Math.max(5, rn.startW - actualDx)}%`;
+            }
+          });
+          bottomNeighbors.forEach(bn => {
+            const el = document.getElementById(`panel-box-${bn.id}`);
+            if (el) {
+              el.style.top = `${Math.max(0, bn.startY + actualDy)}%`;
+              el.style.height = `${Math.max(5, bn.startH - actualDy)}%`;
+            }
+          });
+        }
+      };
+
+      const onPointerUp = (upEvt) => {
+        document.removeEventListener('pointermove', onPointerMove);
+        document.removeEventListener('pointerup', onPointerUp);
+        
+        const dx = ((upEvt.clientX - startX) / rect.width) * 100;
+        const dy = ((upEvt.clientY - startY) / rect.height) * 100;
+
+        if (type === 'move') {
+          const finalX = Math.max(0, Math.min(100 - startLocal.w, startLocal.x + dx));
+          const finalY = Math.max(0, Math.min(100 - startLocal.h, startLocal.y + dy));
+          updatePanel(panel.id, { x: finalX, y: finalY });
+        } else if (type === 'resize-right') {
+          const finalW = Math.max(5, Math.min(100 - startLocal.x, startLocal.w + dx));
+          const actualDx = finalW - startLocal.w;
+
+          updateData(draft => {
+            let updatedPanels = draft.panels.map(p => {
+              if (p.id === panel.id) return { ...p, w: finalW };
+              const rNeighbor = rightNeighbors.find(rn => rn.id === p.id);
+              if (rNeighbor) {
+                return {
+                  ...p,
+                  x: Math.max(0, rNeighbor.startX + actualDx),
+                  w: Math.max(5, rNeighbor.startW - actualDx)
+                };
+              }
+              return p;
+            });
+            return { ...draft, panels: updatedPanels };
+          });
+        } else if (type === 'resize-left') {
+          const finalX = Math.max(0, Math.min(startLocal.x + startLocal.w - 5, startLocal.x + dx));
+          const actualDx = finalX - startLocal.x;
+          const finalW = startLocal.w - actualDx;
+
+          updateData(draft => {
+            let updatedPanels = draft.panels.map(p => {
+              if (p.id === panel.id) return { ...p, x: finalX, w: finalW };
+              const lNeighbor = leftNeighbors.find(ln => ln.id === p.id);
+              if (lNeighbor) {
+                return {
+                  ...p,
+                  w: Math.max(5, lNeighbor.startW + actualDx)
+                };
+              }
+              return p;
+            });
+            return { ...draft, panels: updatedPanels };
+          });
+        } else if (type === 'resize-bottom') {
+          const finalH = Math.max(5, Math.min(100 - startLocal.y, startLocal.h + dy));
+          const actualDy = finalH - startLocal.h;
+
+          updateData(draft => {
+            let updatedPanels = draft.panels.map(p => {
+              if (p.id === panel.id) return { ...p, h: finalH };
+              const bNeighbor = bottomNeighbors.find(bn => bn.id === p.id);
+              if (bNeighbor) {
+                return {
+                  ...p,
+                  y: Math.max(0, bNeighbor.startY + actualDy),
+                  h: Math.max(5, bNeighbor.startH - actualDy)
+                };
+              }
+              return p;
+            });
+            return { ...draft, panels: updatedPanels };
+          });
+        } else if (type === 'resize-top') {
+          const finalY = Math.max(0, Math.min(startLocal.y + startLocal.h - 5, startLocal.y + dy));
+          const actualDy = finalY - startLocal.y;
+          const finalH = startLocal.h - actualDy;
+
+          updateData(draft => {
+            let updatedPanels = draft.panels.map(p => {
+              if (p.id === panel.id) return { ...p, y: finalY, h: finalH };
+              const tNeighbor = topNeighbors.find(tn => tn.id === p.id);
+              if (tNeighbor) {
+                return {
+                  ...p,
+                  h: Math.max(5, tNeighbor.startH + actualDy)
+                };
+              }
+              return p;
+            });
+            return { ...draft, panels: updatedPanels };
+          });
+        } else if (type === 'resize-corner') {
+          const finalW = Math.max(5, Math.min(100 - startLocal.x, startLocal.w + dx));
+          const finalH = Math.max(5, Math.min(100 - startLocal.y, startLocal.h + dy));
+          const actualDx = finalW - startLocal.w;
+          const actualDy = finalH - startLocal.h;
+
+          updateData(draft => {
+            let updatedPanels = draft.panels.map(p => {
+              if (p.id === panel.id) return { ...p, w: finalW, h: finalH };
+              
+              const rNeighbor = rightNeighbors.find(rn => rn.id === p.id);
+              const bNeighbor = bottomNeighbors.find(bn => bn.id === p.id);
+              
+              let newP = { ...p };
+              if (rNeighbor) {
+                newP.x = Math.max(0, rNeighbor.startX + actualDx);
+                newP.w = Math.max(5, rNeighbor.startW - actualDx);
+              }
+              if (bNeighbor) {
+                newP.y = Math.max(0, bNeighbor.startY + actualDy);
+                newP.h = Math.max(5, bNeighbor.startH - actualDy);
+              }
+              return newP;
+            });
+            return { ...draft, panels: updatedPanels };
+          });
+        }
+      };
+
+      document.addEventListener('pointermove', onPointerMove);
+      document.addEventListener('pointerup', onPointerUp);
+    };
+
+    return (
+      <div 
+        id={`panel-box-${panel.id}`}
+        className={`absolute bg-white border-[3px] border-black group cursor-default transition-shadow duration-150
+          ${isSelected ? 'ring-2 ring-blue-500 shadow-md' : ''}
+        `}
+        style={{ left: `${local.x}%`, top: `${local.y}%`, width: `${local.w}%`, height: `${local.h}%` }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          bringPanelToFront(panel.id);
+        }}
+      >
+        {/* 4개 테두리 전체 경계선 드래그 조절기 (Left, Right, Top, Bottom) */}
+        {!isDrawingMode && (
+          <>
+            {/* 좌측 사이드 조절 핸들 */}
+            <div 
+              onPointerDown={(e) => handleDragStart(e, 'resize-left')}
+              className="absolute left-0 top-0 w-2.5 h-full -ml-1 cursor-col-resize opacity-0 hover:opacity-100 group-hover:opacity-40 bg-blue-500 z-40 transition-opacity"
+              title="좌측 경계선 드래그 조절"
+            />
+            {/* 우측 사이드 조절 핸들 */}
+            <div 
+              onPointerDown={(e) => handleDragStart(e, 'resize-right')}
+              className="absolute right-0 top-0 w-2.5 h-full -mr-1 cursor-col-resize opacity-0 hover:opacity-100 group-hover:opacity-40 bg-blue-500 z-40 transition-opacity"
+              title="우측 경계선 드래그 조절"
+            />
+            {/* 상단 사이드 조절 핸들 */}
+            <div 
+              onPointerDown={(e) => handleDragStart(e, 'resize-top')}
+              className="absolute left-0 top-0 w-full h-2.5 -mt-1 cursor-row-resize opacity-0 hover:opacity-100 group-hover:opacity-40 bg-blue-500 z-40 transition-opacity"
+              title="상단 경계선 드래그 조절"
+            />
+            {/* 하단 사이드 조절 핸들 */}
+            <div 
+              onPointerDown={(e) => handleDragStart(e, 'resize-bottom')}
+              className="absolute left-0 bottom-0 w-full h-2.5 -mb-1 cursor-row-resize opacity-0 hover:opacity-100 group-hover:opacity-40 bg-blue-500 z-40 transition-opacity"
+              title="하단 경계선 드래그 조절"
+            />
+
+            {/* 좌상단 무브 핸들 아이콘 */}
+            <div 
+              onPointerDown={(e) => handleDragStart(e, 'move')}
+              className={`absolute -top-3 -left-3 bg-blue-500 hover:bg-blue-600 text-white p-1 rounded cursor-move z-50 transition-opacity shadow-md
+                ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}
+              `}
+              title="컷 위치 변경"
+            >
+              <Move size={14} />
+            </div>
+
+            {/* 우상단 컷 전용 퀵 툴바 (말풍선 추가 버튼 탑재 - 호버 및 터치/선택 시 상시 노출) */}
+            <div 
+              onPointerDown={(e) => e.stopPropagation()} 
+              className={`absolute top-2 right-2 flex gap-1 transition-opacity z-50 bg-white/95 p-1 rounded-lg shadow-md border border-gray-200
+                ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}
+              `}
+            >
+              <button onClick={() => addBubbleToPanel(panel)} className="p-1.5 hover:bg-green-50 rounded text-green-600" title="이 컷 내부에 말풍선 추가"><MessageCirclePlus size={16} /></button>
+              <div className="w-px h-6 bg-gray-300 mx-0.5"></div>
+              <button onClick={() => splitPanel(panel, 'row')} className="p-1.5 hover:bg-gray-100 rounded text-gray-700" title="가로선으로 나누기 (상하 분할)"><SplitSquareHorizontal size={16} /></button>
+              <button onClick={() => splitPanel(panel, 'col')} className="p-1.5 hover:bg-gray-100 rounded text-gray-700" title="세로선으로 나누기 (좌우 분할)"><SplitSquareVertical size={16} /></button>
+              <div className="w-px h-6 bg-gray-300 mx-0.5"></div>
+              <button onClick={() => deletePanel(panel.id)} className="p-1.5 hover:bg-red-50 rounded text-red-500" title="컷 삭제"><Trash2 size={16} /></button>
+            </div>
+
+            {/* 우하단 리사이즈 스케일링 코너 핸들 */}
+            <div 
+              onPointerDown={(e) => handleDragStart(e, 'resize-corner')}
+              className={`absolute -bottom-2 -right-2 bg-blue-500 hover:bg-blue-600 text-white p-1 rounded-full cursor-se-resize z-50 transition-opacity shadow-md
+                ${isSelected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}
+              `}
+              title="컷 크기 변경"
+            >
+              <Scaling size={12} />
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  // 2. 드래그가 가능한 말풍선 오브젝트 (Z-Index 제어 및 웹뷰 씹힘 차단)
+  const DraggableBubble = ({ bubble }) => {
+    const [local, setLocal] = useState({ x: bubble.x, y: bubble.y });
+    const [text, setText] = useState(bubble.text);
+    
+    useEffect(() => { setLocal({ x: bubble.x, y: bubble.y }); }, [bubble.x, bubble.y]);
+    useEffect(() => { setText(bubble.text); }, [bubble.text]);
+
+    const handleDragStart = (e) => {
+      if (isDrawingMode || e.target.tagName.toLowerCase() === 'textarea') return;
+      e.preventDefault();
+      e.stopPropagation();
+      bringBubbleToFront(bubble.id);
+      
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startLocal = { ...local };
+      const rect = canvasRef.current.getBoundingClientRect();
+
+      const onPointerMove = (moveEvt) => {
+        const dx = ((moveEvt.clientX - startX) / rect.width) * 100;
+        const dy = ((moveEvt.clientY - startY) / rect.height) * 100;
+        setLocal({ 
+          x: Math.max(0, Math.min(100, startLocal.x + dx)), 
+          y: Math.max(0, Math.min(100, startLocal.y + dy)) 
+        });
+      };
+
+      const onPointerUp = (upEvt) => {
+        document.removeEventListener('pointermove', onPointerMove);
+        document.removeEventListener('pointerup', onPointerUp);
+        const dx = ((upEvt.clientX - startX) / rect.width) * 100;
+        const dy = ((upEvt.clientY - startY) / rect.height) * 100;
+        const finalX = Math.max(0, Math.min(100, startLocal.x + dx));
+        const finalY = Math.max(0, Math.min(100, startLocal.y + dy));
+        updateBubble(bubble.id, { x: finalX, y: finalY });
+      };
+      
+      document.addEventListener('pointermove', onPointerMove);
+      document.addEventListener('pointerup', onPointerUp);
+    };
+
+    return (
+      <div
+        onPointerDown={handleDragStart}
+        style={{ 
+          left: `${local.x}%`, 
+          top: `${local.y}%`, 
+          transform: 'translate(-50%, -50%)',
+          pointerEvents: isDrawingMode ? 'none' : 'auto' 
+        }}
+        className={`absolute min-w-[140px] bg-white border-2 border-gray-800 rounded-3xl shadow-lg flex flex-col group transition-all duration-300 pointer-events-auto
+          ${isDrawingMode ? 'opacity-20 z-10' : 'opacity-100 z-50'}
+        `}
+      >
+        <div className="h-6 bg-gray-50 rounded-t-3xl cursor-grab active:cursor-grabbing flex items-center justify-center border-b border-gray-200">
+          <GripHorizontal size={14} className="text-gray-400" />
+          <button 
+            onPointerDown={(e) => e.stopPropagation()} 
+            onClick={() => deleteBubble(bubble.id)}
+            className="absolute right-1.5 text-red-400 opacity-0 group-hover:opacity-100 hover:text-red-600 p-1"
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={() => updateBubble(bubble.id, { text })}
+          placeholder="대사 입력..."
+          className="w-full h-[70px] p-2 resize-none outline-none text-center bg-transparent rounded-b-3xl text-sm leading-snug text-black font-semibold"
+        />
+      </div>
+    );
+  };
+
+  // 3. 드로잉용 캔버스 (Iframe/WebKit 브라우저 터치 씹힘 방지 스타일 통합)
+  const DrawingCanvas = () => {
+    const [currentPath, setCurrentPath] = useState(null);
+
+    const getCoords = (e) => {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) / rect.width) * 100;
+      const y = ((e.clientY - rect.top) / rect.height) * 100;
+      return { x, y };
+    };
+
+    const onPointerDown = (e) => {
+      if (!isDrawingMode) return;
+      const { x, y } = getCoords(e);
+      setCurrentPath(`M ${x} ${y}`);
+      e.target.setPointerCapture(e.pointerId);
+    };
+
+    const onPointerMove = (e) => {
+      if (!isDrawingMode || !currentPath) return;
+      const { x, y } = getCoords(e);
+      setCurrentPath(prev => `${prev} L ${x} ${y}`);
+    };
+
+    const onPointerUp = () => {
+      if (!isDrawingMode || !currentPath) return;
+      saveDrawing({ id: generateId(), path: currentPath });
+      setCurrentPath(null);
+    };
+
+    return (
+      <svg
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        style={{ pointerEvents: isDrawingMode ? 'auto' : 'none' }} 
+        className={`absolute inset-0 w-full h-full touch-none 
+          ${isDrawingMode ? 'cursor-crosshair z-40' : 'z-20'}`}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+      >
+        {currentPageData.drawings.map(d => (
+          <path key={d.id} d={d.path} stroke="#ff3366" fill="none" vectorEffect="non-scaling-stroke" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        ))}
+        {currentPath && (
+          <path d={currentPath} stroke="#ff3366" fill="none" vectorEffect="non-scaling-stroke" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        )}
+      </svg>
+    );
+  };
+
+  return (
+    <div className="h-screen flex flex-col bg-[#f0f0f5] overflow-hidden" style={{ backgroundImage: 'radial-gradient(#d1d1e0 1px, transparent 1px)', backgroundSize: '20px 20px' }}>
+      
+      {/* 🔹 상단 헤더 (z-50 및 e.stopPropagation 바인딩을 통해 최상단 레이어 락 확보) */}
+      <header 
+        className="bg-white shadow-sm px-4 py-3 flex flex-wrap items-center justify-between z-50 flex-shrink-0 relative"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h1 className="text-xl font-bold text-gray-800 flex items-center gap-2">
+          <span className="text-2xl">📖</span>
+          <input
+            type="text"
+            value={projectTitle}
+            onChange={(e) => setProjectTitle(e.target.value)}
+            className="border-b border-transparent hover:border-gray-300 focus:border-blue-500 focus:outline-none bg-transparent py-0.5 px-1 rounded text-lg font-bold w-48 sm:w-64 transition-colors text-gray-800"
+            placeholder="콘티 제목 입력"
+            title="클릭하여 제목을 변경할 수 있습니다"
+          />
+        </h1>
+        
+        <div className="flex items-center gap-2" onPointerDown={(e) => e.stopPropagation()}>
+          <button 
+            onClick={(e) => { e.stopPropagation(); addPanel(); }} 
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 text-blue-600 border border-blue-200 rounded-lg text-sm font-bold hover:bg-blue-100 transition-colors pointer-events-auto"
+          >
+            <Plus size={16} /> 컷 추가
+          </button>
+          
+          <button 
+            onClick={(e) => { e.stopPropagation(); addBubble(); }} 
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-green-50 text-green-600 border border-green-200 rounded-lg text-sm font-bold hover:bg-green-100 transition-colors pointer-events-auto" 
+            title="화면 빈 공간에 말풍선 자유 배치"
+          >
+            <MessageCirclePlus size={16} /> 말풍선 추가
+          </button>
+
+          <div className="w-px h-6 bg-gray-300 mx-1"></div>
+
+          {/* 용지 규격 선택 */}
+          <div className="flex items-center gap-1 bg-gray-50 px-2 py-1.5 rounded-lg border border-gray-200 pointer-events-auto">
+            <File size={16} className="text-gray-500" />
+            <select 
+              value={paperSize} 
+              onChange={(e) => { e.stopPropagation(); setPaperSize(e.target.value); }} 
+              className="bg-transparent font-bold text-sm outline-none cursor-pointer"
+            >
+              <option value="A5">A5 규격</option>
+              <option value="B6">B6 규격</option>
+            </select>
+          </div>
+
+          {/* 실행취소 / 다시실행 */}
+          <div className="flex bg-gray-50 rounded-lg p-1 border border-gray-200 pointer-events-auto">
+            <button 
+              onClick={(e) => { e.stopPropagation(); undo(); }} 
+              disabled={currentHistory.past.length === 0} 
+              className="p-1.5 rounded hover:bg-white disabled:opacity-30" 
+              title="실행 취소"
+            >
+              <Undo size={16} />
+            </button>
+            <button 
+              onClick={(e) => { e.stopPropagation(); redo(); }} 
+              disabled={currentHistory.future.length === 0} 
+              className="p-1.5 rounded hover:bg-white disabled:opacity-30" 
+              title="다시 실행"
+            >
+              <Redo size={16} />
+            </button>
+          </div>
+          
+          <button 
+            onClick={(e) => { e.stopPropagation(); setIsDrawingMode(!isDrawingMode); }} 
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all shadow-sm pointer-events-auto
+              ${isDrawingMode ? 'bg-pink-500 text-white animate-pulse' : 'bg-white border border-gray-300 text-gray-700 hover:bg-gray-50'}`}
+          >
+            {isDrawingMode ? <PenTool size={16} /> : <MousePointer2 size={16} />}
+            {isDrawingMode ? '드로잉 모드 켜짐' : '드로잉 모드 꺼짐'}
+          </button>
+
+          <div className="flex items-center gap-1 pointer-events-auto">
+            <button 
+              onClick={(e) => { e.stopPropagation(); saveJSON(); }} 
+              className="flex items-center gap-1.5 bg-gray-800 text-white px-3 py-2 rounded-lg text-sm hover:bg-gray-700"
+            >
+              <Save size={16} /> 저장
+            </button>
+            <label 
+              onClick={(e) => e.stopPropagation()} 
+              className="flex items-center gap-1.5 bg-white border border-gray-300 text-gray-700 px-3 py-2 rounded-lg text-sm hover:bg-gray-50 cursor-pointer"
+            >
+              <FolderOpen size={16} /> 열기
+              <input type="file" accept=".json" onChange={loadJSON} className="hidden" />
+            </label>
+          </div>
+        </div>
+      </header>
+
+      {/* 🔹 메인 작업부 (사이드바 + 콘티 도화지) */}
+      <div className="flex flex-1 overflow-hidden" onClick={() => setSelectedPanelId(null)}>
+        
+        {/* 🔹 좌측 페이지 통합 사이드바 */}
+        <aside className="w-[215px] bg-white border-r border-gray-200 flex flex-col shadow-sm z-30 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+          <div className="p-2.5 border-b border-gray-200">
+            <button onClick={addPage} className="w-full bg-blue-50 text-blue-600 border border-blue-200 hover:bg-blue-100 py-2 rounded-lg flex items-center justify-center gap-1 font-bold text-xs transition-colors">
+              <Plus size={14} /> 새 페이지 추가
+            </button>
+          </div>
+
+          {/* 2열 실시간 미니맵 형식 페이지 리스트 */}
+          <div className="flex-1 overflow-y-auto p-2.5 bg-gray-50 space-y-2">
+            <div className="grid grid-cols-2 gap-2">
+              {pagesInfo.map((p, index) => {
+                const pData = pageHistories[p.id]?.present || createDefaultPageData(paperSize);
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => setCurrentPageId(p.id)}
+                    className={`relative aspect-[1/1.414] bg-white rounded-md flex items-center justify-center cursor-pointer transition-all group overflow-hidden
+                      ${currentPageId === p.id ? 'ring-2 ring-blue-500 shadow-md scale-[1.03]' : 'border border-gray-300 hover:border-gray-400'}
+                    `}
+                  >
+                    <div className="absolute inset-0 bg-white pointer-events-none p-0.5">
+                      <div className="relative w-full h-full border border-gray-100 overflow-hidden bg-white">
+                        {pData.panels.map(pan => (
+                          <div key={pan.id} className="absolute border-[0.5px] border-black bg-white" style={{ left: `${pan.x}%`, top: `${pan.y}%`, width: `${pan.w}%`, height: `${pan.h}%` }} />
+                        ))}
+                        <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 w-full h-full">
+                          {pData.drawings.map(d => (
+                            <path key={d.id} d={d.path} stroke="#ff3366" strokeWidth="2.5" fill="none" vectorEffect="non-scaling-stroke" />
+                          ))}
+                        </svg>
+                      </div>
+                    </div>
+                    
+                    <span className={`absolute bottom-0.5 right-1 text-xs font-black z-20 drop-shadow-sm ${currentPageId === p.id ? 'text-blue-600' : 'text-gray-400'}`}>
+                      {index + 1}p
+                    </span>
+                    
+                    {pagesInfo.length > 1 && (
+                      <button 
+                        onClick={(e) => { e.stopPropagation(); deletePage(p.id); }} 
+                        className="absolute top-0.5 left-0.5 opacity-0 group-hover:opacity-100 bg-red-500 text-white p-0.5 rounded-full hover:bg-red-600 transition-opacity z-30 shadow-sm"
+                      >
+                        <Trash2 size={10} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 사이드바 최하단 수납형 페이지 메모 패드 */}
+          <div className="h-[180px] border-t border-gray-200 bg-yellow-50/60 flex flex-col flex-shrink-0">
+            <div className="p-2 border-b border-yellow-100 flex items-center gap-1.5 text-yellow-800 bg-yellow-100/50 font-bold text-[11px]">
+              <StickyNote size={13} className="text-yellow-700" />
+              <span>페이지 메모 ({pageIndex + 1}p)</span>
+            </div>
+            <textarea
+              value={currentPageInfo?.memo || ''}
+              onChange={(e) => updateMemo(e.target.value)}
+              placeholder="해당 연출 의도나 대본 등을 이곳에 자유롭게 기록해 두세요."
+              className="flex-1 w-full bg-transparent p-2 resize-none outline-none text-xs text-gray-700 leading-normal placeholder-gray-400 font-medium"
+            />
+          </div>
+        </aside>
+
+        {/* 🔹 중앙 캔버스 도화지 */}
+        <main className="flex-1 overflow-auto p-8 flex justify-center items-start">
+          <div 
+            ref={canvasRef}
+            className={`bg-white shadow-2xl relative transition-all duration-300 origin-top flex-shrink-0 border border-gray-200
+              ${isDrawingMode ? 'ring-4 ring-pink-500' : ''}
+            `}
+            style={{ width: `${currentDims.w}px`, height: `${currentDims.h}px` }}
+            onClick={(e) => {
+              setSelectedPanelId(null);
+            }}
+          >
+            {/* 고정 가이드라인 - 재단안전영역선 */}
+            <div 
+              className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 border border-dashed border-gray-300 pointer-events-none z-0"
+              style={{ width: `${currentDims.safeW}%`, height: `${currentDims.safeH}%` }}
+            />
+            
+            <div className="absolute top-2 left-2 text-[10px] text-gray-400 font-bold pointer-events-none z-0 select-none">
+              {currentDims.name} 안전가이드선 수치매칭
+            </div>
+
+            {/* 1. 패널 레이어 (z-10) */}
+            <div className="absolute inset-0 z-10" style={{ pointerEvents: isDrawingMode ? 'none' : 'auto' }}>
+              {currentPageData.panels.map(panel => (
+                <DraggablePanel key={`panel-${panel.id}`} panel={panel} />
+              ))}
+            </div>
+
+            {/* 2. 손글씨/펜화 드로잉 오버레이 레이어 (모드별 z-index 및 포인터 트래킹 분리) */}
+            <DrawingCanvas />
+
+            {/* 3. 말풍선 오버레이 레이어 (z-30) */}
+            <div className="absolute inset-0 z-30 pointer-events-none" style={{ pointerEvents: 'none' }}>
+              <div className="relative w-full h-full">
+                {currentPageData.bubbles.map(bubble => (
+                  <DraggableBubble key={`bubble-${bubble.id}`} bubble={bubble} />
+                ))}
+              </div>
+            </div>
+            
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
